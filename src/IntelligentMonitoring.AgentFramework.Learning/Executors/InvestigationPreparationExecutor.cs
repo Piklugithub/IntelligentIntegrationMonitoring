@@ -5,29 +5,33 @@ using Microsoft.Agents.AI.Workflows;
 namespace IntelligentMonitoring.AgentFramework.Learning.Executors;
 
 internal sealed class InvestigationPreparationExecutor()
-    : Executor<InvestigationWorkflowContext, InvestigationPreparationResult>(
+    : Executor<InvestigationValidationResult, InvestigationPreparationResult>(
         "InvestigationPreparationExecutor")
 {
     public override ValueTask<InvestigationPreparationResult> HandleAsync(
-        InvestigationWorkflowContext input,
+        InvestigationValidationResult input,
         IWorkflowContext context,
         CancellationToken cancellationToken = default)
     {
+        var investigation = input.Context
+            ?? throw new InvalidOperationException(
+                "Validated investigation context is missing.");
+
         Console.WriteLine();
         Console.WriteLine("[InvestigationPreparationExecutor]");
-
         Console.WriteLine(
-            $"Preparing investigation for {input.TransactionId}");
+            $"Preparing investigation for {investigation.TransactionId}");
 
         var result = new InvestigationPreparationResult
         {
-            EventId = input.EventId,
-            TransactionId = input.TransactionId,
-            TraceId = input.TraceId,
-            ServiceName = input.ServiceName,
-            Environment = input.Environment,
+            EventId = investigation.EventId,
+            TransactionId = investigation.TransactionId,
+            TraceId = investigation.TraceId,
+            ServiceName = investigation.ServiceName,
+            Environment = investigation.Environment,
             Status = "Prepared",
-            Message = $"Investigation prepared for {input.TransactionId}"
+            Message =
+                $"Investigation prepared for {investigation.TransactionId}"
         };
 
         Console.WriteLine("Preparation completed.");

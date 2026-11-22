@@ -5,42 +5,76 @@ using Microsoft.Agents.AI.Workflows;
 namespace IntelligentMonitoring.AgentFramework.Learning.Executors;
 
 internal sealed class TransactionValidationExecutor()
-    : Executor<InvestigationWorkflowContext, InvestigationWorkflowContext>(
+    : Executor<InvestigationWorkflowContext, InvestigationValidationResult>(
         "TransactionValidationExecutor")
 {
-    public override ValueTask<InvestigationWorkflowContext> HandleAsync(
+    public override ValueTask<InvestigationValidationResult> HandleAsync(
         InvestigationWorkflowContext input,
         IWorkflowContext context,
         CancellationToken cancellationToken = default)
     {
         Console.WriteLine();
         Console.WriteLine("[TransactionValidationExecutor]");
+        Console.WriteLine("Validating investigation context...");
+
+        var errors = new List<string>();
 
         if (input.EventId == Guid.Empty)
         {
-            throw new ArgumentException("EventId cannot be empty.");
+            errors.Add("EventId cannot be empty.");
         }
 
         if (string.IsNullOrWhiteSpace(input.TransactionId))
         {
-            throw new ArgumentException("TransactionId is required.");
+            errors.Add("TransactionId is required.");
         }
 
         if (string.IsNullOrWhiteSpace(input.TraceId))
         {
-            throw new ArgumentException("TraceId is required.");
+            errors.Add("TraceId is required.");
+        }
+
+        if (string.IsNullOrWhiteSpace(input.ServiceName))
+        {
+            errors.Add("ServiceName is required.");
+        }
+
+        if (string.IsNullOrWhiteSpace(input.Environment))
+        {
+            errors.Add("Environment is required.");
+        }
+
+        if (errors.Count > 0)
+        {
+            var errorMessage = string.Join(" ", errors);
+
+            Console.WriteLine("Validation failed.");
+            Console.WriteLine(errorMessage);
+
+            return ValueTask.FromResult(
+                new InvestigationValidationResult
+                {
+                    IsValid = false,
+                    Context = input,
+                    ErrorMessage = errorMessage
+                });
         }
 
         var validatedContext = input with
         {
-            TransactionId = input.TransactionId.Trim()
+            TransactionId = input.TransactionId.Trim(),
+            TraceId = input.TraceId.Trim(),
+            ServiceName = input.ServiceName.Trim(),
+            Environment = input.Environment.Trim()
         };
 
-        Console.WriteLine($"Event ID: {validatedContext.EventId}");
-        Console.WriteLine($"Transaction ID: {validatedContext.TransactionId}");
-        Console.WriteLine($"Trace ID: {validatedContext.TraceId}");
         Console.WriteLine("Validation successful.");
 
-        return ValueTask.FromResult(validatedContext);
+        return ValueTask.FromResult(
+            new InvestigationValidationResult
+            {
+                IsValid = true,
+                Context = validatedContext
+            });
     }
 }

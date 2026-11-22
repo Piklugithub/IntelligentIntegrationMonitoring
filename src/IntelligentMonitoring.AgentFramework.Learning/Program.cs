@@ -6,38 +6,61 @@ using Microsoft.Agents.AI.Workflows;
 // 1. Create executors.
 var validationExecutor = new TransactionValidationExecutor();
 
-var preparationExecutor = new InvestigationPreparationExecutor();
+var preparationExecutor =
+    new InvestigationPreparationExecutor();
 
-// 2. Configure the workflow.
+var validationFailureExecutor =
+    new ValidationFailureExecutor();
+
+// 2. Create workflow builder.
 WorkflowBuilder builder = new(validationExecutor);
 
-builder.AddEdge(validationExecutor, preparationExecutor);
+// 3. Configure conditional routing.
 
-builder.WithOutputFrom(preparationExecutor);
+builder.AddSwitch(
+    validationExecutor,
+    switchBuilder => switchBuilder
 
+        // Valid input: continue investigation.
+        .AddCase<InvestigationValidationResult>(
+            result => result.IsValid,
+            preparationExecutor)
+
+        // Invalid input: handle validation failure.
+        .AddCase<InvestigationValidationResult>(
+            result => !result.IsValid,
+            validationFailureExecutor)
+);
+
+
+// 4. Both branches can produce the final workflow output.
+builder.WithOutputFrom(
+    preparationExecutor,
+    validationFailureExecutor);
+
+// 5. Build workflow.
 var workflow = builder
-    .WithName("TypedTransactionInvestigationWorkflow")
+    .WithName("ConditionalInvestigationWorkflow")
     .WithDescription(
-        "Validates investigation context and prepares an investigation.")
+        "Validates investigation context and routes execution based on the result.")
     .Build();
 
-// 3. Prepare workflow input.
+// 6. Prepare input.
 var input = new InvestigationWorkflowContext
 {
     EventId = Guid.NewGuid(),
-    TransactionId = "TXN-20003",
+    TransactionId = "",
     TraceId = "TRACE-20003",
     ServiceName = "warehouse-events-api",
     Environment = "QA"
 };
 
 Console.WriteLine("========================================");
-Console.WriteLine("TYPED INVESTIGATION WORKFLOW");
+Console.WriteLine("CONDITIONAL INVESTIGATION WORKFLOW");
 Console.WriteLine("========================================");
 
 Console.WriteLine($"Transaction: {input.TransactionId}");
 
-// 4. Execute workflow.
 try
 {
     await using var run = await InProcessExecution.RunAsync(
@@ -52,26 +75,21 @@ try
                 $"Executor completed: {completed.ExecutorId}");
         }
 
-        if (workflowEvent is WorkflowOutputEvent output)
+        if (workflowEvent is WorkflowOutputEvent output &&
+            output.Data is InvestigationPreparationResult result)
         {
-            if (output.Data is InvestigationPreparationResult result)
-            {
-                Console.WriteLine();
-                Console.WriteLine("========== FINAL RESULT ==========");
-                Console.WriteLine($"Event ID: {result.EventId}");
-                Console.WriteLine($"Transaction ID: {result.TransactionId}");
-                Console.WriteLine($"Trace ID: {result.TraceId}");
-                Console.WriteLine($"Service: {result.ServiceName}");
-                Console.WriteLine($"Environment: {result.Environment}");
-                Console.WriteLine($"Status: {result.Status}");
-                Console.WriteLine($"Message: {result.Message}");
-            }
+            Console.WriteLine();
+            Console.WriteLine("========== FINAL RESULT ==========");
+            Console.WriteLine($"Status: {result.Status}");
+            Console.WriteLine($"Transaction ID: {result.TransactionId}");
+            Console.WriteLine($"Message: {result.Message}");
         }
     }
 }
 catch (Exception ex)
 {
     Console.WriteLine("Workflow execution failed.");
+    Console.WriteLine($"Exception: {ex.GetType().Name}");
     Console.WriteLine(ex.Message);
 }
 
