@@ -2,64 +2,55 @@
 using IntelligentMonitoring.AgentFramework.Learning.Executors;
 using IntelligentMonitoring.AgentFramework.Learning.Models;
 using Microsoft.Agents.AI.Workflows;
+using System.Diagnostics;
 
 // 1. Create executors.
-var validationExecutor = new TransactionValidationExecutor();
+var dispatcher = new InvestigationDispatcherExecutor();
 
-var preparationExecutor =
-    new InvestigationPreparationExecutor();
+var transactionEvidence = new TransactionEvidenceExecutor();
 
-var validationFailureExecutor =
-    new ValidationFailureExecutor();
+var serviceHealthEvidence = new ServiceHealthEvidenceExecutor();
 
-// 2. Create workflow builder.
-WorkflowBuilder builder = new(validationExecutor);
+var aggregator = new EvidenceAggregationExecutor();
 
-// 3. Configure conditional routing.
+// 2. Build the workflow.
+WorkflowBuilder builder = new(dispatcher);
 
-builder.AddSwitch(
-    validationExecutor,
-    switchBuilder => switchBuilder
+// 3. Fan-out: send context to both evidence executors.
+builder.AddFanOutEdge(
+    dispatcher,
+    [transactionEvidence, serviceHealthEvidence]);
 
-        // Valid input: continue investigation.
-        .AddCase<InvestigationValidationResult>(
-            result => result.IsValid,
-            preparationExecutor)
+// 4. Fan-in: wait for both evidence executors.
+builder.AddFanInBarrierEdge(
+    [transactionEvidence, serviceHealthEvidence],
+    aggregator);
 
-        // Invalid input: handle validation failure.
-        .AddCase<InvestigationValidationResult>(
-            result => !result.IsValid,
-            validationFailureExecutor)
-);
+// 5. Only expose the aggregator's output.
+builder.WithOutputFrom(aggregator);
 
-
-// 4. Both branches can produce the final workflow output.
-builder.WithOutputFrom(
-    preparationExecutor,
-    validationFailureExecutor);
-
-// 5. Build workflow.
+// 6. Build workflow.
 var workflow = builder
-    .WithName("ConditionalInvestigationWorkflow")
+    .WithName("ParallelInvestigationAggregationWorkflow")
     .WithDescription(
-        "Validates investigation context and routes execution based on the result.")
+        "Retrieves independent evidence concurrently and aggregates the results.")
     .Build();
 
-// 6. Prepare input.
+// 7. Prepare input.
 var input = new InvestigationWorkflowContext
 {
     EventId = Guid.NewGuid(),
-    TransactionId = "",
+    TransactionId = "TXN-20003",
     TraceId = "TRACE-20003",
     ServiceName = "warehouse-events-api",
     Environment = "QA"
 };
 
 Console.WriteLine("========================================");
-Console.WriteLine("CONDITIONAL INVESTIGATION WORKFLOW");
+Console.WriteLine("PARALLEL INVESTIGATION WITH AGGREGATION");
 Console.WriteLine("========================================");
 
-Console.WriteLine($"Transaction: {input.TransactionId}");
+var stopwatch = Stopwatch.StartNew();
 
 try
 {
@@ -76,13 +67,34 @@ try
         }
 
         if (workflowEvent is WorkflowOutputEvent output &&
-            output.Data is InvestigationPreparationResult result)
+            output.Data is EvidenceAggregationResult result &&
+            result.IsComplete)
         {
             Console.WriteLine();
-            Console.WriteLine("========== FINAL RESULT ==========");
-            Console.WriteLine($"Status: {result.Status}");
-            Console.WriteLine($"Transaction ID: {result.TransactionId}");
-            Console.WriteLine($"Message: {result.Message}");
+            Console.WriteLine("========== COMBINED EVIDENCE ==========");
+
+            Console.WriteLine(
+                $"Evidence collected: {result.EvidenceCount}");
+
+            foreach (var evidence in result.Evidence)
+            {
+                Console.WriteLine();
+                Console.WriteLine($"Source: {evidence.Source}");
+                Console.WriteLine($"Transaction: {evidence.TransactionId}");
+                Console.WriteLine($"Success: {evidence.IsSuccessful}");
+                Console.WriteLine($"Details: {evidence.Details}");
+                Console.WriteLine(
+                    $"Duration: {evidence.ExecutionDurationMs} ms");
+            }
+
+            Console.WriteLine();
+            Console.WriteLine("========== INVESTIGATION SUMMARY ==========");
+
+            foreach (var evidence in result.Evidence)
+            {
+                Console.WriteLine(
+                    $"{evidence.Source}: {evidence.Details}");
+            }
         }
     }
 }
@@ -93,5 +105,11 @@ catch (Exception ex)
     Console.WriteLine(ex.Message);
 }
 
+stopwatch.Stop();
+
 Console.WriteLine();
+Console.WriteLine("========================================");
+Console.WriteLine(
+    $"Total workflow duration: {stopwatch.ElapsedMilliseconds} ms");
 Console.WriteLine("WORKFLOW FINISHED");
+Console.WriteLine("========================================");
