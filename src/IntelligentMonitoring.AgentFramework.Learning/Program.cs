@@ -1,10 +1,16 @@
 ﻿
 using IntelligentMonitoring.AgentFramework.Learning.Executors;
 using IntelligentMonitoring.AgentFramework.Learning.Models;
+using Microsoft.Agents.AI;
 using Microsoft.Agents.AI.Workflows;
+using Microsoft.Extensions.AI;
+using OllamaSharp;
 using System.Diagnostics;
 
-// 1. Create executors.
+// =====================================================
+// 1. Create executors
+// =====================================================
+
 var dispatcher = new InvestigationDispatcherExecutor();
 
 var transactionEvidence = new TransactionEvidenceExecutor();
@@ -13,30 +19,93 @@ var serviceHealthEvidence = new ServiceHealthEvidenceExecutor();
 
 var aggregator = new EvidenceAggregationExecutor();
 
-// 2. Build the workflow.
+var promptExecutor = new EvidenceToPromptExecutor();
+
+// =====================================================
+// 2. Configure the Ollama AI Agent
+// =====================================================
+
+// Configure Ollama
+var endpoint = "http://localhost:11434";
+var modelName = "qwen2.5:3b";
+
+var httpClient = new HttpClient
+{
+    BaseAddress = new Uri(endpoint),
+    Timeout = TimeSpan.FromMinutes(5)
+};
+
+IChatClient chatClient = new OllamaApiClient(
+    httpClient,
+    modelName);
+
+// Create AI Agent
+AIAgent investigationAgent = chatClient.AsAIAgent(
+    name: "IntegrationInvestigationAgent",
+    instructions: """
+        You are an enterprise supply chain integration
+        failure investigation specialist.
+
+        Analyse only the supplied evidence.
+
+        Never invent transaction details or log entries.
+        Distinguish confirmed facts from probable causes.
+        Explain potential business impact.
+        Recommend practical troubleshooting actions.
+        Identify missing evidence when information is insufficient.
+
+        Structure your response using:
+
+        - Investigation Summary
+        - Confirmed Facts
+        - Probable Root Cause
+        - Business Impact
+        - Recommended Actions
+        - Missing Information
+        """);
+
+var aiAnalysisExecutor = new AgentAnalysisExecutor(
+    investigationAgent);
+// =====================================================
+// 3. Build the workflow
+// =====================================================
+
 WorkflowBuilder builder = new(dispatcher);
 
-// 3. Fan-out: send context to both evidence executors.
+// Fan-out: retrieve evidence concurrently.
 builder.AddFanOutEdge(
     dispatcher,
     [transactionEvidence, serviceHealthEvidence]);
 
-// 4. Fan-in: wait for both evidence executors.
+// Fan-in: wait for both evidence sources.
 builder.AddFanInBarrierEdge(
     [transactionEvidence, serviceHealthEvidence],
     aggregator);
 
-// 5. Only expose the aggregator's output.
-builder.WithOutputFrom(aggregator);
+// Convert aggregated evidence into an AI prompt.
+builder.AddEdge(aggregator, promptExecutor);
 
-// 6. Build workflow.
+// Send the prompt to the AI Agent.
+builder.AddEdge(promptExecutor, aiAnalysisExecutor);
+
+// Only expose the AI Agent's output.
+builder.WithOutputFrom(aiAnalysisExecutor);
+
+// =====================================================
+// 4. Build workflow
+// =====================================================
+
 var workflow = builder
-    .WithName("ParallelInvestigationAggregationWorkflow")
+    .WithName("AiPoweredInvestigationWorkflow")
     .WithDescription(
-        "Retrieves independent evidence concurrently and aggregates the results.")
+        "Retrieves evidence in parallel, aggregates it, " +
+        "and analyses it using an AI agent.")
     .Build();
 
-// 7. Prepare input.
+// =====================================================
+// 5. Prepare investigation input
+// =====================================================
+
 var input = new InvestigationWorkflowContext
 {
     EventId = Guid.NewGuid(),
@@ -47,16 +116,24 @@ var input = new InvestigationWorkflowContext
 };
 
 Console.WriteLine("========================================");
-Console.WriteLine("PARALLEL INVESTIGATION WITH AGGREGATION");
+Console.WriteLine("AI-POWERED INTEGRATION INVESTIGATION");
 Console.WriteLine("========================================");
 
 var stopwatch = Stopwatch.StartNew();
+
+// =====================================================
+// 6. Execute workflow
+// =====================================================
+
 
 try
 {
     await using var run = await InProcessExecution.RunAsync(
         workflow,
         input);
+
+    Console.WriteLine();
+    Console.WriteLine("========== WORKFLOW EVENTS ==========");
 
     foreach (var workflowEvent in run.NewEvents)
     {
@@ -67,45 +144,39 @@ try
         }
 
         if (workflowEvent is WorkflowOutputEvent output &&
-            output.Data is EvidenceAggregationResult result &&
-            result.IsComplete)
+            output.Data is string aiResponse)
         {
             Console.WriteLine();
-            Console.WriteLine("========== COMBINED EVIDENCE ==========");
+            Console.WriteLine("========== AI INVESTIGATION RESULT ==========");
+            Console.WriteLine(aiResponse);
+        }
 
-            Console.WriteLine(
-                $"Evidence collected: {result.EvidenceCount}");
-
-            foreach (var evidence in result.Evidence)
-            {
-                Console.WriteLine();
-                Console.WriteLine($"Source: {evidence.Source}");
-                Console.WriteLine($"Transaction: {evidence.TransactionId}");
-                Console.WriteLine($"Success: {evidence.IsSuccessful}");
-                Console.WriteLine($"Details: {evidence.Details}");
-                Console.WriteLine(
-                    $"Duration: {evidence.ExecutionDurationMs} ms");
-            }
-
+        if (workflowEvent is WorkflowErrorEvent error)
+        {
             Console.WriteLine();
-            Console.WriteLine("========== INVESTIGATION SUMMARY ==========");
-
-            foreach (var evidence in result.Evidence)
-            {
-                Console.WriteLine(
-                    $"{evidence.Source}: {evidence.Details}");
-            }
+            Console.WriteLine("Workflow error:");
+            Console.WriteLine(error.Data);
         }
     }
+
+    Console.WriteLine();
+    Console.WriteLine(
+     $"Total outgoing events: {run.OutgoingEvents.Count()}");
 }
 catch (Exception ex)
 {
+    Console.WriteLine();
     Console.WriteLine("Workflow execution failed.");
     Console.WriteLine($"Exception: {ex.GetType().Name}");
-    Console.WriteLine(ex.Message);
+    Console.WriteLine($"Message: {ex.Message}");
 }
 
+
 stopwatch.Stop();
+
+// =====================================================
+// 7. Execution summary
+// =====================================================
 
 Console.WriteLine();
 Console.WriteLine("========================================");

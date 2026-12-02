@@ -4,9 +4,9 @@ using Microsoft.Agents.AI.Workflows;
 
 namespace IntelligentMonitoring.AgentFramework.Learning.Executors;
 
+[SendsMessage(typeof(EvidenceAggregationResult))]
 internal sealed class EvidenceAggregationExecutor()
-    : Executor<EvidenceResult, EvidenceAggregationResult>(
-        "EvidenceAggregationExecutor")
+    : Executor<EvidenceResult>("EvidenceAggregationExecutor")
 {
     private const int ExpectedEvidenceCount = 2;
 
@@ -14,12 +14,14 @@ internal sealed class EvidenceAggregationExecutor()
 
     private readonly List<EvidenceResult> _evidence = [];
 
-    public override ValueTask<EvidenceAggregationResult> HandleAsync(
+    public override async ValueTask HandleAsync(
         EvidenceResult input,
         IWorkflowContext context,
         CancellationToken cancellationToken = default)
     {
-        EvidenceAggregationResult result;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        EvidenceAggregationResult? completedResult = null;
 
         lock (_syncLock)
         {
@@ -36,23 +38,29 @@ internal sealed class EvidenceAggregationExecutor()
             Console.WriteLine("[EvidenceAggregationExecutor]");
             Console.WriteLine($"Received evidence from: {input.Source}");
 
-            result = new EvidenceAggregationResult
+            Console.WriteLine(
+                $"Evidence collected: {_evidence.Count}/{ExpectedEvidenceCount}");
+
+            // Create the final result only when all evidence arrives.
+            if (_evidence.Count == ExpectedEvidenceCount)
             {
-                IsComplete = _evidence.Count == ExpectedEvidenceCount,
-                EvidenceCount = _evidence.Count,
-                ExpectedEvidenceCount = ExpectedEvidenceCount,
-                Evidence = _evidence.ToList()
-            };
+                completedResult = new EvidenceAggregationResult
+                {
+                    IsComplete = true,
+                    EvidenceCount = _evidence.Count,
+                    ExpectedEvidenceCount = ExpectedEvidenceCount,
+                    Evidence = _evidence.ToList()
+                };
+
+                Console.WriteLine(
+                    "All evidence collected successfully.");
+            }
         }
 
-        Console.WriteLine(
-            $"Evidence collected: {result.EvidenceCount}/{result.ExpectedEvidenceCount}");
-
-        if (result.IsComplete)
+        // Send downstream only once, after collecting all evidence.
+        if (completedResult is not null)
         {
-            Console.WriteLine("All evidence collected successfully.");
+            await context.SendMessageAsync(completedResult);
         }
-
-        return ValueTask.FromResult(result);
     }
 }
