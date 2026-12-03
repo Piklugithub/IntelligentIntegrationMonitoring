@@ -1,14 +1,46 @@
 ﻿
+using IntelligentMonitoring.AgentFramework.Learning.Agents;
 using IntelligentMonitoring.AgentFramework.Learning.Executors;
 using IntelligentMonitoring.AgentFramework.Learning.Models;
-using Microsoft.Agents.AI;
-using Microsoft.Agents.AI.Workflows;
 using Microsoft.Extensions.AI;
+using Microsoft.Agents.AI.Workflows;
 using OllamaSharp;
 using System.Diagnostics;
 
 // =====================================================
-// 1. Create executors
+// 1. Configure Ollama
+// =====================================================
+
+var ollamaEndpoint = "http://localhost:11434";
+var ollamaModelName = "qwen2.5:3b";
+
+var httpClient = new HttpClient
+{
+    BaseAddress = new Uri(ollamaEndpoint),
+    Timeout = TimeSpan.FromMinutes(5)
+};
+
+IChatClient chatClient = new OllamaApiClient(
+    httpClient,
+    ollamaModelName);
+
+// =====================================================
+// 2. Create three specialized agents
+// =====================================================
+
+var agentFactory = new InvestigationAgentFactory(chatClient);
+
+var transactionAgent =
+    agentFactory.CreateTransactionAnalysisAgent();
+
+var serviceHealthAgent =
+    agentFactory.CreateServiceHealthAgent();
+
+var coordinatorAgent =
+    agentFactory.CreateInvestigationCoordinatorAgent();
+
+// =====================================================
+// 3. Create evidence retrieval executors
 // =====================================================
 
 var dispatcher = new InvestigationDispatcherExecutor();
@@ -17,93 +49,113 @@ var transactionEvidence = new TransactionEvidenceExecutor();
 
 var serviceHealthEvidence = new ServiceHealthEvidenceExecutor();
 
-var aggregator = new EvidenceAggregationExecutor();
-
-var promptExecutor = new EvidenceToPromptExecutor();
+var evidenceAggregator = new EvidenceAggregationExecutor();
 
 // =====================================================
-// 2. Configure the Ollama AI Agent
+// 4. Create specialist prompt executors
 // =====================================================
 
-// Configure Ollama
-var endpoint = "http://localhost:11434";
-var modelName = "qwen2.5:3b";
+var transactionPrompt = new SpecialistEvidencePromptExecutor(
+    "TransactionSpecialistPrompt",
+    "transaction failure analysis specialist",
+    "transaction");
 
-var httpClient = new HttpClient
-{
-    BaseAddress = new Uri(endpoint),
-    Timeout = TimeSpan.FromMinutes(5)
-};
+var healthPrompt = new SpecialistEvidencePromptExecutor(
+    "ServiceHealthSpecialistPrompt",
+    "downstream service health specialist",
+    "health");
 
-IChatClient chatClient = new OllamaApiClient(
-    httpClient,
-    modelName);
-
-// Create AI Agent
-AIAgent investigationAgent = chatClient.AsAIAgent(
-    name: "IntegrationInvestigationAgent",
-    instructions: """
-        You are an enterprise supply chain integration
-        failure investigation specialist.
-
-        Analyse only the supplied evidence.
-
-        Never invent transaction details or log entries.
-        Distinguish confirmed facts from probable causes.
-        Explain potential business impact.
-        Recommend practical troubleshooting actions.
-        Identify missing evidence when information is insufficient.
-
-        Structure your response using:
-
-        - Investigation Summary
-        - Confirmed Facts
-        - Probable Root Cause
-        - Business Impact
-        - Recommended Actions
-        - Missing Information
-        """);
-
-var aiAnalysisExecutor = new AgentAnalysisExecutor(
-    investigationAgent);
 // =====================================================
-// 3. Build the workflow
+// 5. Create specialist AI executors
+// =====================================================
+
+var transactionAgentExecutor =
+    new AgentAnalysisExecutor(
+        "TransactionAnalysisExecutor",
+        transactionAgent);
+
+var serviceHealthAgentExecutor =
+    new AgentAnalysisExecutor(
+        "ServiceHealthAnalysisExecutor",
+        serviceHealthAgent);
+
+// =====================================================
+// 6. Create specialist aggregation and coordinator
+// =====================================================
+
+var specialistAggregator =
+    new SpecialistAnalysisAggregationExecutor();
+
+var coordinatorPrompt =
+    new CoordinatorPromptExecutor();
+
+var coordinatorAgentExecutor =
+    new AgentAnalysisExecutor(
+        "InvestigationCoordinatorExecutor",
+        coordinatorAgent);
+
+// =====================================================
+// 7. Build workflow
 // =====================================================
 
 WorkflowBuilder builder = new(dispatcher);
 
-// Fan-out: retrieve evidence concurrently.
+// Existing evidence retrieval: fan-out.
 builder.AddFanOutEdge(
     dispatcher,
     [transactionEvidence, serviceHealthEvidence]);
 
-// Fan-in: wait for both evidence sources.
+// Existing evidence retrieval: fan-in.
 builder.AddFanInBarrierEdge(
     [transactionEvidence, serviceHealthEvidence],
-    aggregator);
+    evidenceAggregator);
 
-// Convert aggregated evidence into an AI prompt.
-builder.AddEdge(aggregator, promptExecutor);
+// New: send aggregated evidence to both specialist branches.
+builder.AddFanOutEdge(
+    evidenceAggregator,
+    [transactionPrompt, healthPrompt]);
 
-// Send the prompt to the AI Agent.
-builder.AddEdge(promptExecutor, aiAnalysisExecutor);
+// Each specialist analyses its own evidence.
+builder.AddEdge(
+    transactionPrompt,
+    transactionAgentExecutor);
 
-// Only expose the AI Agent's output.
-builder.WithOutputFrom(aiAnalysisExecutor);
+builder.AddEdge(
+    healthPrompt,
+    serviceHealthAgentExecutor);
+
+// Wait for both specialist agents and aggregate their responses.
+builder.AddFanInBarrierEdge(
+    [transactionAgentExecutor, serviceHealthAgentExecutor],
+    specialistAggregator);
+
+// Prepare the coordinator prompt.
+builder.AddEdge(
+    specialistAggregator,
+    coordinatorPrompt);
+
+// Coordinator produces the final investigation.
+builder.AddEdge(
+    coordinatorPrompt,
+    coordinatorAgentExecutor);
+
+// Expose only the final coordinator response.
+builder.WithOutputFrom(coordinatorAgentExecutor);
 
 // =====================================================
-// 4. Build workflow
+// 8. Build workflow
 // =====================================================
 
 var workflow = builder
-    .WithName("AiPoweredInvestigationWorkflow")
+    .WithName("MultiAgentInvestigationWorkflow")
     .WithDescription(
-        "Retrieves evidence in parallel, aggregates it, " +
-        "and analyses it using an AI agent.")
+        "Retrieves integration evidence, analyses it using " +
+        "two specialist agents, and produces a consolidated " +
+        "investigation using a coordinator agent.")
     .Build();
 
 // =====================================================
-// 5. Prepare investigation input
+// 9. Prepare investigation input
 // =====================================================
 
 var input = new InvestigationWorkflowContext
@@ -115,16 +167,17 @@ var input = new InvestigationWorkflowContext
     Environment = "QA"
 };
 
-Console.WriteLine("========================================");
-Console.WriteLine("AI-POWERED INTEGRATION INVESTIGATION");
-Console.WriteLine("========================================");
+// =====================================================
+// 10. Execute workflow
+// =====================================================
+
+Console.WriteLine("==========================================");
+Console.WriteLine("MULTI-AGENT INTEGRATION INVESTIGATION");
+Console.WriteLine($"Model: {ollamaModelName}");
+Console.WriteLine("Agents: 3");
+Console.WriteLine("==========================================");
 
 var stopwatch = Stopwatch.StartNew();
-
-// =====================================================
-// 6. Execute workflow
-// =====================================================
-
 
 try
 {
@@ -147,7 +200,9 @@ try
             output.Data is string aiResponse)
         {
             Console.WriteLine();
-            Console.WriteLine("========== AI INVESTIGATION RESULT ==========");
+            Console.WriteLine(
+                "========== FINAL INVESTIGATION REPORT ==========");
+
             Console.WriteLine(aiResponse);
         }
 
@@ -161,7 +216,7 @@ try
 
     Console.WriteLine();
     Console.WriteLine(
-     $"Total outgoing events: {run.OutgoingEvents.Count()}");
+        $"Total outgoing events: {run.OutgoingEvents.Count()}");
 }
 catch (Exception ex)
 {
@@ -170,17 +225,16 @@ catch (Exception ex)
     Console.WriteLine($"Exception: {ex.GetType().Name}");
     Console.WriteLine($"Message: {ex.Message}");
 }
+finally
+{
+    stopwatch.Stop();
 
+    Console.WriteLine();
+    Console.WriteLine("==========================================");
+    Console.WriteLine(
+        $"Total duration: {stopwatch.ElapsedMilliseconds} ms");
+    Console.WriteLine("WORKFLOW FINISHED");
+    Console.WriteLine("==========================================");
 
-stopwatch.Stop();
-
-// =====================================================
-// 7. Execution summary
-// =====================================================
-
-Console.WriteLine();
-Console.WriteLine("========================================");
-Console.WriteLine(
-    $"Total workflow duration: {stopwatch.ElapsedMilliseconds} ms");
-Console.WriteLine("WORKFLOW FINISHED");
-Console.WriteLine("========================================");
+    httpClient.Dispose();
+}
