@@ -283,6 +283,37 @@ public sealed class FailureEventRepository(
             "mark failed");
     }
 
+    public async Task<bool> RenewLeaseAsync(
+    Guid eventId,
+    Guid leaseId,
+    DateTimeOffset newLeaseExpiresAtUtc,
+    CancellationToken cancellationToken = default)
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        if (newLeaseExpiresAtUtc <= now)
+        {
+            throw new ArgumentException(
+                "New lease expiry must be in the future.",
+                nameof(newLeaseExpiresAtUtc));
+        }
+
+        var affectedRows = await dbContext.IntegrationFailures
+            .Where(x =>
+                x.EventId == eventId &&
+                x.InvestigationStatus == "Processing" &&
+                x.LeaseId == leaseId &&
+                x.ProcessingLeaseExpiresAtUtc != null &&
+                x.ProcessingLeaseExpiresAtUtc > now)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(
+                    x => x.ProcessingLeaseExpiresAtUtc,
+                    newLeaseExpiresAtUtc),
+                cancellationToken);
+
+        return affectedRows == 1;
+    }
+
     private static void EnsureOneRowUpdated(
         int affectedRows,
         Guid eventId,
