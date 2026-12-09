@@ -7,6 +7,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using OllamaSharp;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 
@@ -289,46 +290,124 @@ public sealed class AgentFrameworkFailureAnalysisService
         return trimmed[start..(end + 1)];
     }
 
+
     private async Task<FailureAnalysisResult> AnalyzeDeepAsync(
-    TransactionInvestigationReport investigation,
-    CancellationToken cancellationToken)
+        TransactionInvestigationReport investigation,
+        CancellationToken cancellationToken)
     {
-        _logger.LogInformation(
-            "Deep investigation started for transaction {TransactionId}.",
-            investigation.TransactionId);
+        var totalStopwatch = Stopwatch.StartNew();
 
-        // Step 1: Transaction Specialist
-        var transactionFindings =
-            await _transactionAgent.AnalyzeAsync(
-                investigation,
+        var transactionId = investigation.TransactionId;
+
+        _logger.LogInformation(
+            "Deep investigation started. TransactionId: {TransactionId}",
+            transactionId);
+
+        try
+        {
+            // Step 1: Transaction Specialist
+            var transactionFindings = await ExecuteAgentAsync(
+                "TransactionSpecialist",
+                transactionId,
+                ct => _transactionAgent.AnalyzeAsync(investigation, ct),
                 cancellationToken);
 
-        _logger.LogInformation(
-            "Transaction Specialist findings received for {TransactionId}.",
-            investigation.TransactionId);
-
-        // Step 2: Service Health Specialist
-        var serviceHealthFindings =
-            await _serviceHealthAgent.AnalyzeAsync(
-                investigation,
+            // Step 2: Service Health Specialist
+            var serviceHealthFindings = await ExecuteAgentAsync(
+                "ServiceHealthSpecialist",
+                transactionId,
+                ct => _serviceHealthAgent.AnalyzeAsync(investigation, ct),
                 cancellationToken);
 
-        _logger.LogInformation(
-            "Service Health Specialist findings received for {TransactionId}.",
-            investigation.TransactionId);
-
-        // Step 3: Coordinator
-        var finalResult =
-            await _coordinatorAgent.AnalyzeAsync(
-                investigation,
-                transactionFindings,
-                serviceHealthFindings,
+            // Step 3: Coordinator
+            var finalResult = await ExecuteAgentAsync(
+                "Coordinator",
+                transactionId,
+                ct => _coordinatorAgent.AnalyzeAsync(
+                    investigation,
+                    transactionFindings,
+                    serviceHealthFindings,
+                    ct),
                 cancellationToken);
 
-        _logger.LogInformation(
-            "Deep investigation completed for transaction {TransactionId}.",
-            investigation.TransactionId);
+            totalStopwatch.Stop();
 
-        return finalResult;
+            _logger.LogInformation(
+                "Deep investigation completed. TransactionId: {TransactionId}, TotalDurationMs: {DurationMs}",
+                transactionId,
+                totalStopwatch.ElapsedMilliseconds);
+
+            return finalResult;
+        }
+        catch (Exception ex)
+        {
+            totalStopwatch.Stop();
+
+            _logger.LogError(
+                ex,
+                "Deep investigation failed. TransactionId: {TransactionId}, TotalDurationMs: {DurationMs}",
+                transactionId,
+                totalStopwatch.ElapsedMilliseconds);
+
+            throw;
+        }
     }
+
+
+
+    private async Task<T> ExecuteAgentAsync<T>(
+        string agentName,
+        string transactionId,
+        Func<CancellationToken, Task<T>> execute,
+        CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+
+        _logger.LogInformation(
+            "Agent execution started. TransactionId: {TransactionId}, Agent: {AgentName}",
+            transactionId,
+            agentName);
+
+        try
+        {
+            var result = await execute(cancellationToken);
+
+            stopwatch.Stop();
+
+            _logger.LogInformation(
+                "Agent execution completed. TransactionId: {TransactionId}, Agent: {AgentName}, Status: Completed, DurationMs: {DurationMs}",
+                transactionId,
+                agentName,
+                stopwatch.ElapsedMilliseconds);
+
+            return result;
+        }
+        catch (OperationCanceledException)
+            when (cancellationToken.IsCancellationRequested)
+        {
+            stopwatch.Stop();
+
+            _logger.LogWarning(
+                "Agent execution cancelled. TransactionId: {TransactionId}, Agent: {AgentName}, DurationMs: {DurationMs}",
+                transactionId,
+                agentName,
+                stopwatch.ElapsedMilliseconds);
+
+            throw;
+        }
+        catch (Exception ex)
+        {
+            stopwatch.Stop();
+
+            _logger.LogError(
+                ex,
+                "Agent execution failed. TransactionId: {TransactionId}, Agent: {AgentName}, DurationMs: {DurationMs}",
+                transactionId,
+                agentName,
+                stopwatch.ElapsedMilliseconds);
+
+            throw;
+        }
+    }
+
 }

@@ -72,52 +72,54 @@ public sealed class FailureInvestigationWorker(
         using var timer = new PeriodicTimer(
             TimeSpan.FromSeconds(pollingInterval));
 
-        do
+        try
         {
-            try
+            do
             {
-                await ProcessDueEventsAsync(
-                    batchSize,
-                    lookbackHours,
-                    postFailureBufferMinutes,
-                    maxRetries,
-                    processingLeaseMinutes,
-                    stoppingToken);
-            }
-            catch (OperationCanceledException)
-                when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                logger.LogError(
-                    ex,
-                    "Unexpected error while polling pending investigations.");
-            }
-
-            try
-            {
-                if (!await timer.WaitForNextTickAsync(stoppingToken))
+                try
+                {
+                    await ProcessDueEventsAsync(
+                        batchSize,
+                        lookbackHours,
+                        postFailureBufferMinutes,
+                        processingLeaseMinutes,
+                        maxRetries,
+                        stoppingToken);
+                }
+                catch (OperationCanceledException)
+                    when (stoppingToken.IsCancellationRequested)
+                {
                     break;
-            }
-            catch (OperationCanceledException)
-                when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(
+                        ex,
+                        "Unexpected error while polling pending investigations.");
+                }
 
-        } while (!stoppingToken.IsCancellationRequested);
+            } while (await timer.WaitForNextTickAsync(stoppingToken));
+        }
+        catch (OperationCanceledException)
+            when (stoppingToken.IsCancellationRequested)
+        {
+            // Normal worker shutdown.
+        }
 
-        logger.LogInformation("Failure investigation worker stopped.");
+        logger.LogInformation(
+            "Failure investigation worker stopped.");
     }
+
+    // ---------------------------------------------------------
+    // 1. Retrieve and claim pending events
+    // ---------------------------------------------------------
 
     private async Task ProcessDueEventsAsync(
         int batchSize,
         int lookbackHours,
         int postFailureBufferMinutes,
-        int maxRetries,
         int processingLeaseMinutes,
+        int maxRetries,
         CancellationToken cancellationToken)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
@@ -145,7 +147,6 @@ public sealed class FailureInvestigationWorker(
             var leaseExpiresAtUtc =
                 DateTimeOffset.UtcNow.AddMinutes(processingLeaseMinutes);
 
-            // Atomically claim the event and receive its ownership token.
             var leaseId = await eventRepository.MarkProcessingAsync(
                 workItem.EventId,
                 leaseExpiresAtUtc,
@@ -171,12 +172,147 @@ public sealed class FailureInvestigationWorker(
                 leaseId.Value,
                 lookbackHours,
                 postFailureBufferMinutes,
+                processingLeaseMinutes,
                 maxRetries,
                 cancellationToken);
         }
     }
 
+    // ---------------------------------------------------------
+    // 2. Processing wrapper with lease heartbeat
+    // ---------------------------------------------------------
+
     private async Task ProcessSingleEventAsync(
+        FailureEventWorkItem workItem,
+        Guid leaseId,
+        int lookbackHours,
+        int postFailureBufferMinutes,
+        int processingLeaseMinutes,
+        int maxRetries,
+        CancellationToken cancellationToken)
+    {
+        using var processingCts =
+            CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken);
+
+        var heartbeatTask = RenewLeasePeriodicallyAsync(
+            workItem.EventId,
+            leaseId,
+            processingLeaseMinutes,
+            processingCts);
+
+        try
+        {
+            await ProcessSingleEventCoreAsync(
+                workItem,
+                leaseId,
+                lookbackHours,
+                postFailureBufferMinutes,
+                maxRetries,
+                processingCts.Token);
+        }
+        catch (OperationCanceledException)
+            when (!cancellationToken.IsCancellationRequested &&
+                  processingCts.IsCancellationRequested)
+        {
+            logger.LogWarning(
+                "Investigation stopped because lease ownership was lost. EventId: {EventId}, LeaseId: {LeaseId}",
+                workItem.EventId,
+                leaseId);
+        }
+        finally
+        {
+            processingCts.Cancel();
+
+            await heartbeatTask;
+        }
+    }
+
+    // ---------------------------------------------------------
+    // 3. Renew lease while AI investigation is running
+    // ---------------------------------------------------------
+
+    private async Task RenewLeasePeriodicallyAsync(
+        Guid eventId,
+        Guid leaseId,
+        int processingLeaseMinutes,
+        CancellationTokenSource processingCts)
+    {
+        var leaseDuration =
+            TimeSpan.FromMinutes(processingLeaseMinutes);
+
+        var renewalInterval =
+            TimeSpan.FromTicks(leaseDuration.Ticks / 3);
+
+        using var timer = new PeriodicTimer(renewalInterval);
+
+        try
+        {
+            logger.LogInformation(
+                "Lease heartbeat started. EventId: {EventId}, LeaseId: {LeaseId}, RenewalIntervalSeconds: {Interval}",
+                eventId,
+                leaseId,
+                renewalInterval.TotalSeconds);
+
+            while (await timer.WaitForNextTickAsync(
+                       processingCts.Token))
+            {
+                await using var scope =
+                    scopeFactory.CreateAsyncScope();
+
+                var eventRepository =
+                    scope.ServiceProvider
+                        .GetRequiredService<IFailureEventRepository>();
+
+                var newExpiry =
+                    DateTimeOffset.UtcNow.Add(leaseDuration);
+
+                var renewed = await eventRepository.RenewLeaseAsync(
+                    eventId,
+                    leaseId,
+                    newExpiry,
+                    processingCts.Token);
+
+                if (!renewed)
+                {
+                    logger.LogError(
+                        "Lease renewal rejected. EventId: {EventId}, LeaseId: {LeaseId}. Investigation will be stopped.",
+                        eventId,
+                        leaseId);
+
+                    processingCts.Cancel();
+                    return;
+                }
+
+                logger.LogInformation(
+                    "Lease renewed successfully. EventId: {EventId}, LeaseId: {LeaseId}, NewExpiryUtc: {NewExpiry}",
+                    eventId,
+                    leaseId,
+                    newExpiry);
+            }
+        }
+        catch (OperationCanceledException)
+            when (processingCts.IsCancellationRequested)
+        {
+            // Normal heartbeat shutdown.
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Lease heartbeat failed. EventId: {EventId}, LeaseId: {LeaseId}. Investigation will be stopped.",
+                eventId,
+                leaseId);
+
+            processingCts.Cancel();
+        }
+    }
+
+    // ---------------------------------------------------------
+    // 4. Actual investigation, AI analysis and persistence
+    // ---------------------------------------------------------
+
+    private async Task ProcessSingleEventCoreAsync(
         FailureEventWorkItem workItem,
         Guid leaseId,
         int lookbackHours,
@@ -210,7 +346,7 @@ public sealed class FailureInvestigationWorker(
             var startTime =
                 workItem.OccurredAtUtc.AddHours(-lookbackHours);
 
-            var endTime = Max(
+            var endTime = Min(
                 DateTimeOffset.UtcNow,
                 workItem.OccurredAtUtc.AddMinutes(
                     postFailureBufferMinutes));
@@ -299,6 +435,10 @@ public sealed class FailureInvestigationWorker(
         }
     }
 
+    // ---------------------------------------------------------
+    // 5. Handle events where Loki returns no logs
+    // ---------------------------------------------------------
+
     private async Task HandleNoLogsAsync(
         FailureEventWorkItem workItem,
         Guid leaseId,
@@ -331,7 +471,9 @@ public sealed class FailureInvestigationWorker(
         }
 
         var delay = GetRetryDelay(workItem.RetryCount);
-        var nextRetryAt = DateTimeOffset.UtcNow.Add(delay);
+
+        var nextRetryAt =
+            DateTimeOffset.UtcNow.Add(delay);
 
         await repository.ScheduleRetryAsync(
             workItem.EventId,
@@ -346,6 +488,10 @@ public sealed class FailureInvestigationWorker(
             nextRetryAt,
             workItem.EventId);
     }
+
+    // ---------------------------------------------------------
+    // 6. Handle investigation processing errors
+    // ---------------------------------------------------------
 
     private async Task HandleProcessingErrorAsync(
         FailureEventWorkItem workItem,
@@ -377,7 +523,9 @@ public sealed class FailureInvestigationWorker(
         }
 
         var delay = GetRetryDelay(workItem.RetryCount);
-        var nextRetryAt = DateTimeOffset.UtcNow.Add(delay);
+
+        var nextRetryAt =
+            DateTimeOffset.UtcNow.Add(delay);
 
         await repository.ScheduleRetryAsync(
             workItem.EventId,
@@ -393,6 +541,10 @@ public sealed class FailureInvestigationWorker(
             workItem.EventId);
     }
 
+    // ---------------------------------------------------------
+    // 7. Utility methods
+    // ---------------------------------------------------------
+
     private static TimeSpan GetRetryDelay(int retryCount)
     {
         var index = Math.Clamp(
@@ -403,11 +555,11 @@ public sealed class FailureInvestigationWorker(
         return RetryDelays[index];
     }
 
-    private static DateTimeOffset Max(
+    private static DateTimeOffset Min(
         DateTimeOffset first,
         DateTimeOffset second)
     {
-        return first >= second ? first : second;
+        return first <= second ? first : second;
     }
 
     private static void ValidateConfiguration(

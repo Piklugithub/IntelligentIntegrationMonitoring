@@ -38,4 +38,10 @@ public interface IFailureEventRepository
         Guid leaseId,
         string lastError,
         CancellationToken cancellationToken = default);
+
+    Task<bool> RenewLeaseAsync(
+    Guid eventId,
+    Guid leaseId,
+    DateTimeOffset newLeaseExpiresAtUtc,
+    CancellationToken cancellationToken = default);
 }
